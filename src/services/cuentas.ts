@@ -15,6 +15,8 @@ export const itemSchema = z.object({
   sin: z.array(z.number().int()).default([]),
   /** Adicionales con precio (extra queso ×2) */
   adicionales: z.array(z.object({ id: z.number().int(), cantidad: z.number().int().min(1).max(20).default(1) })).default([]),
+  /** Porciones a gusto: { id de receta_items, porciones } (1 rodaja de tomate en vez de 2, doble queso…) */
+  porciones: z.array(z.object({ id: z.number().int(), cantidad: z.number().int().min(0).max(30) })).default([]),
   /** Surtido: qué insumos componen el tobo (deben sumar la cantidad exigida por la variante) */
   seleccion: z.array(z.object({ insumo_id: z.number().int(), cantidad: z.number().int().min(1) })).default([]),
 });
@@ -26,6 +28,43 @@ export const pagoSchema = z.object({
   monto: z.number().positive(),
   referencia: z.string().trim().max(80).nullish(),
 });
+
+// ====================================================================== Porciones
+export type LineaReceta = { id: number; insumo_id: number; cantidad: number | string; removible: boolean; etiqueta: string | null; insumo: string;
+  porciones: number | null; max_porciones: number | null; porcion_nombre: string | null };
+
+const plural = (n: number, s: string) => (n === 1 ? s : s === 'porción' ? 'porciones' : /[aeiou]$/i.test(s) ? `${s}s` : `${s}es`);
+/** «Tomate: 1 rodaja (menos)» / «Queso: 3 lonjas (extra)» */
+export const textoPorcion = (r: Pick<LineaReceta, 'etiqueta' | 'insumo' | 'porciones' | 'porcion_nombre'>, n: number) =>
+  `${r.etiqueta ?? r.insumo}: ${n} ${plural(n, r.porcion_nombre || 'porción')} (${n < (r.porciones ?? 1) ? 'menos' : 'extra'})`;
+
+/**
+ * Aplica la receta de UNA unidad con lo que pidió el cliente: ingredientes quitados y porciones a gusto.
+ * Devuelve lo que se descuenta de cada insumo y los modificadores que salen en la comanda.
+ */
+export function aplicarReceta(receta: LineaReceta[], it: Pick<ItemInput, 'sin' | 'porciones'>, producto: string) {
+  const consumo: { insumo_id: number; cantidad: number }[] = [];
+  const mods: { tipo: 'sin' | 'porcion'; nombre: string; insumo_id: number; cantidad: number }[] = [];
+  for (const p of it.porciones ?? [])
+    if (!receta.some((r) => r.id === p.id && (r.porciones || (p.cantidad === 0 && r.removible))))
+      throw new HttpError(400, `Revisa las porciones de ${producto}: la receta cambió, vuelve a elegirlas`);
+  for (const r of receta) {
+    const nombre = r.etiqueta ?? r.insumo;
+    const aj = (it.porciones ?? []).find((x) => x.id === r.id);
+    if (it.sin.includes(r.id) || aj?.cantidad === 0) {
+      if (!r.removible) throw new HttpError(400, `"${nombre}" no se puede retirar de ${producto}`);
+      mods.push({ tipo: 'sin', nombre, insumo_id: r.insumo_id, cantidad: 1 });
+      continue;
+    }
+    if (aj && r.porciones && aj.cantidad !== r.porciones) {
+      const max = r.max_porciones ?? r.porciones * 2;
+      if (aj.cantidad > max) throw new HttpError(400, `${nombre}: máximo ${max} ${plural(max, r.porcion_nombre || 'porción')} en ${producto}`);
+      mods.push({ tipo: 'porcion', nombre: textoPorcion(r, aj.cantidad), insumo_id: r.insumo_id, cantidad: aj.cantidad });
+      consumo.push({ insumo_id: r.insumo_id, cantidad: (Number(r.cantidad) * aj.cantidad) / r.porciones });
+    } else consumo.push({ insumo_id: r.insumo_id, cantidad: Number(r.cantidad) });
+  }
+  return { consumo, mods };
+}
 
 // ====================================================================== Lectura
 export async function detalleCuenta(id: number, db: Db = pool) {
@@ -129,17 +168,14 @@ export async function agregarItems(db: Db, cuentaId: number, items: ItemInput[],
     const consumo = new Map<number, number>();
     const sumar = (insumoId: number, cant: number) => consumo.set(insumoId, (consumo.get(insumoId) ?? 0) + cant);
 
-    // --- Receta e ingredientes retirados
+    // --- Receta: ingredientes retirados y porciones a gusto (descuenta exacto: 1 rodaja de tomate, no 2)
     const receta = await query(
       `SELECT r.*, i.nombre AS insumo FROM receta_items r JOIN insumos i ON i.id = r.insumo_id WHERE r.precio_producto_id = $1`,
       [v.id], db,
     );
-    for (const r of receta) {
-      if (it.sin.includes(r.id)) {
-        if (!r.removible) throw new HttpError(400, `"${r.etiqueta ?? r.insumo}" no se puede retirar de ${v.nombre}`);
-        mods.push({ tipo: 'sin', nombre: r.etiqueta ?? r.insumo, insumo_id: r.insumo_id, adicional_id: null, cantidad: 1, precio_extra: 0 });
-      } else sumar(r.insumo_id, Number(r.cantidad));
-    }
+    const aplicada = aplicarReceta(receta as LineaReceta[], it, v.nombre);
+    for (const m of aplicada.mods) mods.push({ ...m, adicional_id: null, precio_extra: 0 });
+    for (const c of aplicada.consumo) sumar(c.insumo_id, c.cantidad);
 
     // --- Adicionales (tienen precio propio)
     for (const ad of it.adicionales) {

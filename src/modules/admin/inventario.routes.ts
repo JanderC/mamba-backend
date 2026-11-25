@@ -4,6 +4,7 @@ import { type Db, query, tx } from '../../db/pool.js';
 import { R, permitir } from '../../middlewares/auth.js';
 import { HttpError, notFound } from '../../utils/http.js';
 import { MONEDAS } from '../../utils/moneda.js';
+import { JORNADA_HOY, jornada } from '../../services/sistema.js';
 
 export const inventarioRouter = Router();
 
@@ -206,4 +207,70 @@ inventarioRouter.get('/movimientos', async (req, res) => {
       [f.insumo_id ?? null, f.tipo || null, f.limite],
     ),
   );
+});
+
+// ====================================================================== Conteo físico por área (cierre de cocina / barra)
+/**
+ * Lo que salió de cada insumo en la jornada: lo vendido según receta (con porciones exactas),
+ * mermas, consumo interno y entradas. Es el «teórico» contra el que se compara el conteo físico.
+ */
+inventarioRouter.get('/consumo', async (req, res) => {
+  const f = z.object({ area: z.enum(AREAS).optional(), desde: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional() }).parse(req.query);
+  res.json(
+    await query(
+      `SELECT i.id, i.nombre, i.unidad, i.area, i.stock, i.costo_unitario, i.moneda_costo, c.nombre AS categoria,
+              COALESCE(-SUM(m.cantidad) FILTER (WHERE m.tipo IN ('venta','anulacion')), 0) AS vendido,
+              COALESCE(-SUM(m.cantidad) FILTER (WHERE m.tipo = 'merma'), 0)               AS merma,
+              COALESCE(-SUM(m.cantidad) FILTER (WHERE m.tipo = 'consumo_interno'), 0)     AS interno,
+              COALESCE(SUM(m.cantidad) FILTER (WHERE m.tipo = 'entrada'), 0)             AS entradas,
+              COALESCE(SUM(m.cantidad) FILTER (WHERE m.tipo = 'ajuste'), 0)              AS ajustes,
+              (SELECT max(fecha) FROM movimientos_inventario a WHERE a.insumo_id = i.id AND a.tipo = 'ajuste') AS ultimo_conteo
+         FROM insumos i
+         LEFT JOIN categorias_insumo c ON c.id = i.categoria_insumo_id
+         LEFT JOIN movimientos_inventario m ON m.insumo_id = i.id
+              AND ${jornada('m.fecha')} >= COALESCE($2::date, ${JORNADA_HOY})
+        WHERE i.activo AND ($1::text IS NULL OR i.area = $1)
+        GROUP BY i.id, c.nombre
+        ORDER BY c.nombre NULLS LAST, i.nombre`,
+      [f.area ?? null, f.desde ?? null],
+    ),
+  );
+});
+
+/**
+ * Guarda el conteo físico de varios insumos de una vez (fin del turno de cocina o barra).
+ * Cada diferencia queda como «ajuste» en el kardex, con su valor a costo, y se devuelve el resumen.
+ */
+inventarioRouter.post('/conteo', permitir(...R.gestion, 'cocina', 'barra'), async (req, res) => {
+  const c = z
+    .object({
+      area: z.enum(AREAS).optional(),
+      nota: z.string().trim().max(200).nullish(),
+      conteos: z.array(z.object({ insumo_id: z.number().int(), contado: z.number().min(0) })).min(1).max(500),
+    })
+    .parse(req.body);
+  const resultado = await tx(async (db) => {
+    const filas = [];
+    for (const x of c.conteos) {
+      const [ins] = await query(`SELECT * FROM insumos WHERE id = $1 FOR UPDATE`, [x.insumo_id], db);
+      if (!ins) throw notFound('Insumo');
+      const delta = Math.round((x.contado - Number(ins.stock)) * 1000) / 1000;
+      filas.push({ insumo_id: ins.id, nombre: ins.nombre, unidad: ins.unidad, sistema: Number(ins.stock), contado: x.contado, diferencia: delta,
+        valor: Math.round(delta * Number(ins.costo_unitario) * 100) / 100, moneda: ins.moneda_costo });
+      if (delta === 0) continue;
+      await query(`UPDATE insumos SET stock = $2 WHERE id = $1`, [ins.id, x.contado], db);
+      await query(
+        `INSERT INTO movimientos_inventario (insumo_id, tipo, cantidad, stock_resultante, costo_unitario, moneda_costo, nota, usuario_id)
+         VALUES ($1,'ajuste',$2,$3,$4,$5,$6,$7)`,
+        [ins.id, delta, x.contado, ins.costo_unitario, ins.moneda_costo,
+         `Conteo físico${c.area ? ` de ${c.area}` : ''} · ${req.usuario.nombre}${c.nota ? ` · ${c.nota}` : ''}`, req.usuario.id], db,
+      );
+    }
+    return filas;
+  });
+  res.status(201).json({
+    contados: resultado.length,
+    con_diferencia: resultado.filter((r) => r.diferencia !== 0).length,
+    filas: resultado,
+  });
 });

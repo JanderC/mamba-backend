@@ -1,3 +1,4 @@
+import { avisarCambiosQr } from '../../services/avisosQr.js';
 import { Router } from 'express';
 import { z } from 'zod';
 import { type Db, query, tx } from '../../db/pool.js';
@@ -32,7 +33,8 @@ export async function armarCatalogo() {
                              WHERE i.producto_id = p.id AND i.estado <> 'anulado' AND i.creado_en > now() - interval '30 days'), 0) AS vendidos
              FROM productos p WHERE p.visible_pos ORDER BY p.orden, p.nombre`),
     query(`SELECT * FROM precios_producto WHERE activo ORDER BY orden, precio`),
-    query(`SELECT r.id, r.precio_producto_id, r.insumo_id, r.cantidad, r.removible, COALESCE(r.etiqueta, i.nombre) AS etiqueta, i.stock
+    query(`SELECT r.id, r.precio_producto_id, r.insumo_id, r.cantidad, r.removible, COALESCE(r.etiqueta, i.nombre) AS etiqueta, i.stock,
+                  r.porciones, r.max_porciones, r.porcion_nombre
              FROM receta_items r JOIN insumos i ON i.id = r.insumo_id ORDER BY r.orden`),
     query(`SELECT a.*, COALESCE((SELECT array_agg(categoria_id) FROM adicional_categorias WHERE adicional_id = a.id), '{}') AS categorias
              FROM adicionales a WHERE a.activo ORDER BY a.orden, a.nombre`),
@@ -61,6 +63,10 @@ export async function armarCatalogo() {
               precios: preciosEnTodas({ ...v, moneda_base: p.moneda_base }, tasa),
               disponibles,
               removibles: rec.filter((r) => r.removible).map((r) => ({ id: r.id, etiqueta: r.etiqueta })),
+              // Ingredientes que se piden a gusto: «Tomate: 2 rodajas» (se puede pedir menos o más)
+              ajustables: rec.filter((r) => r.porciones).map((r) => ({
+                id: r.id, etiqueta: r.etiqueta, porciones: r.porciones, maximo: r.max_porciones ?? r.porciones * 2, nombre: r.porcion_nombre || 'porción', removible: r.removible,
+              })),
               seleccion: v.seleccion_cantidad
                 ? {
                     cantidad: v.seleccion_cantidad,
@@ -397,6 +403,8 @@ async function cambiarEstado(ids: number[], estado: 'pendiente' | 'preparando' |
       items: items.map((i) => ({ id: i.id, nombre: i.nombre, cantidad: i.cantidad, cuenta_id: i.cuenta_id, lugar: lugarDe(i), cliente: i.cliente,
         mesonero_id: i.mesonero_id, estacion: i.estacion })),
     });
+  // Al cliente del QR que dejó su WhatsApp: «preparando» y «¡listo!»
+  if (items.length) void avisarCambiosQr([...new Set(items.map((i) => Number(i.cuenta_id)))]);
   return items.length;
 }
 

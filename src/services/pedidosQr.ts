@@ -7,7 +7,8 @@ import type { UsuarioToken } from '../middlewares/auth.js';
 import { abrirCuentaEn, armarCatalogo } from '../modules/admin/ventas.routes.js';
 import { HttpError, notFound } from '../utils/http.js';
 import { type Moneda, type Tasa, convertir, precioEn, redondearMoneda } from '../utils/moneda.js';
-import { agregarItems, detalleCuenta, itemSchema } from './cuentas.js';
+import { type LineaReceta, agregarItems, aplicarReceta, detalleCuenta, itemSchema } from './cuentas.js';
+import { avisarPedidoQr, normalizarWhatsapp } from './avisosQr.js';
 import { leerAjustes, tasaVigente } from './sistema.js';
 import { emitir, lugarDe } from './vivo.js';
 
@@ -94,15 +95,13 @@ async function cotizar(db: Db, items: z.infer<typeof itemSchema>[], moneda: Mone
 
     let extras = 0;
     const detalle: string[] = [];
-    if (it.sin.length) {
-      const quitables = await query(
-        `SELECT r.id, COALESCE(r.etiqueta, i.nombre) AS etiqueta FROM receta_items r JOIN insumos i ON i.id = r.insumo_id
-          WHERE r.precio_producto_id = $1 AND r.removible AND r.id = ANY($2::int[])`,
-        [v.id, it.sin], db,
-      );
-      if (quitables.length !== new Set(it.sin).size) throw new HttpError(400, `Revisa los ingredientes de ${v.nombre}`);
-      for (const r of quitables) detalle.push(`SIN ${r.etiqueta}`);
-    }
+    // Ingredientes quitados y porciones a gusto: mismas reglas que al cobrar
+    const receta = await query(
+      `SELECT r.*, i.nombre AS insumo FROM receta_items r JOIN insumos i ON i.id = r.insumo_id WHERE r.precio_producto_id = $1 ORDER BY r.orden`,
+      [v.id], db,
+    );
+    if (it.sin.some((id) => !receta.some((r) => r.id === id))) throw new HttpError(400, `Revisa los ingredientes de ${v.nombre}`);
+    for (const m of aplicarReceta(receta as LineaReceta[], it, v.nombre).mods) detalle.push(m.tipo === 'sin' ? `SIN ${m.nombre}` : `↕ ${m.nombre}`);
     for (const ad of it.adicionales) {
       const [a] = await query(
         `SELECT a.* FROM adicionales a JOIN adicional_categorias ac ON ac.adicional_id = a.id WHERE a.id = $1 AND a.activo AND ac.categoria_id = $2`,
@@ -146,6 +145,8 @@ export const pedidoQrSchema = z.object({
   cuenta_nueva: z.boolean().default(false),
   // Pedidos anteriores de este teléfono: sus siguientes pedidos van a la misma cuenta, sin preguntar
   previos: z.array(z.number().int()).max(20).default([]),
+  /** WhatsApp del cliente para avisarle cómo va su pedido (opcional) */
+  whatsapp: z.string().trim().max(25).nullish(),
 });
 
 /** La cuenta abierta de este teléfono en esta mesa (la de su último pedido aceptado), si la tiene */
@@ -172,6 +173,8 @@ export async function crearPedidoQr(token: string, datos: z.infer<typeof pedidoQ
   if (n >= 4) throw new HttpError(429, 'Tu mesa ya tiene pedidos esperando confirmación. En un momento te atienden.');
 
   const items = datos.items.map((i) => ({ ...i, asiento: null }));
+  const whatsapp = normalizarWhatsapp(datos.whatsapp);
+  if (datos.whatsapp?.trim() && !whatsapp) throw new HttpError(400, 'Revisa tu número de WhatsApp: escríbelo completo, ej. 300 123 4567');
   const moneda = ajustes.moneda_principal;
   const { lineas, total } = await cotizar(pool, items, moneda, await tasaVigente());
 
@@ -184,9 +187,9 @@ export async function crearPedidoQr(token: string, datos: z.infer<typeof pedidoQ
   }
   const nueva = !destino && datos.cuenta_nueva;
   const [p] = await query<{ id: number; creado_en: string }>(
-    `INSERT INTO pedidos_qr (mesa_id, nombre_cliente, nota, items, resumen, moneda, total_estimado, ip, cuenta_destino, cuenta_nueva)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id, creado_en`,
-    [mesa.id, datos.nombre_cliente || null, datos.nota || null, JSON.stringify(items), JSON.stringify(lineas), moneda, total, ip, destino, nueva],
+    `INSERT INTO pedidos_qr (mesa_id, nombre_cliente, nota, items, resumen, moneda, total_estimado, ip, cuenta_destino, cuenta_nueva, whatsapp)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id, creado_en`,
+    [mesa.id, datos.nombre_cliente || null, datos.nota || null, JSON.stringify(items), JSON.stringify(lineas), moneda, total, ip, destino, nueva, whatsapp],
   );
   ultimoPorIp.set(ip, ahora);
   if (ultimoPorIp.size > 5000) ultimoPorIp.clear();
@@ -298,6 +301,7 @@ export async function aceptarPedidoQr(id: number, usuario: UsuarioToken, cuentaE
   emitir({ tipo: 'pedido_qr', accion: 'aceptado', id, mesa_id: mesa.id, lugar: lugarMesa(mesa), cliente: pedido.nombre_cliente, items: nuevos.length,
     total: Number(pedido.total_estimado), moneda: pedido.moneda, cuenta_id: cuentaId });
   emitir({ tipo: 'cuenta', accion: 'pedido_qr', cuenta_id: cuentaId, mesonero_id: cuenta.mesonero_id });
+  void avisarPedidoQr(id, 'confirmado');
   return { cuenta_id: cuentaId };
 }
 
@@ -310,6 +314,7 @@ export async function rechazarPedidoQr(id: number, usuario: UsuarioToken, motivo
   });
   emitir({ tipo: 'pedido_qr', accion: 'rechazado', id, mesa_id: mesa.id, lugar: lugarMesa(mesa), cliente: pedido.nombre_cliente, items: 0,
     total: Number(pedido.total_estimado), moneda: pedido.moneda });
+  void avisarPedidoQr(id, 'rechazado');
 }
 
 /** Cambia el código del QR de una mesa (si se filtró o se dañó el adhesivo): el QR viejo deja de funcionar */

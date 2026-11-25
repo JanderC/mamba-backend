@@ -61,6 +61,8 @@ export type Ajustes = {
   cierre_whatsapp: string;
   cierre_email: string;
   cierre_hora: number;
+  /** Avisar por WhatsApp al cliente del QR cómo va su pedido (si dejó su número) */
+  qr_avisos_whatsapp: boolean;
 };
 
 const DEFECTO: Ajustes = {
@@ -77,6 +79,7 @@ const DEFECTO: Ajustes = {
   cierre_whatsapp: '',
   cierre_email: '',
   cierre_hora: 6,
+  qr_avisos_whatsapp: true,
 };
 
 export async function leerAjustes(db: Db = pool): Promise<Ajustes> {

@@ -28,12 +28,13 @@ const ajustesSchema = z
     cierre_whatsapp: z.string().max(300),
     cierre_email: z.string().max(300),
     cierre_hora: z.number().int().min(0).max(23),
+    qr_avisos_whatsapp: z.boolean(),
   })
   .partial();
 
 /** Interruptores de operación que la gerencia cambia desde el tablero de pedidos (sin tocar el resto de la configuración) */
 configRouter.put('/operacion', permitir('gerente'), async (req, res) => {
-  const cambios = z.object({ qr_auto_aceptar: z.boolean(), cocina_pasa_por_barra: z.boolean() }).partial().parse(req.body);
+  const cambios = z.object({ qr_auto_aceptar: z.boolean(), cocina_pasa_por_barra: z.boolean(), qr_avisos_whatsapp: z.boolean() }).partial().parse(req.body);
   for (const [clave, valor] of Object.entries(cambios)) {
     await query(
       `INSERT INTO ajustes (clave, valor) VALUES ($1, $2::jsonb)

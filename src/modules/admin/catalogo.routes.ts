@@ -63,7 +63,8 @@ const SELECT_PRODUCTO = `
                     'seleccion_categoria_insumo_id', v.seleccion_categoria_insumo_id, 'seleccion_cantidad', v.seleccion_cantidad,
                     'receta', COALESCE((
                        SELECT json_agg(json_build_object('insumo_id', r.insumo_id, 'insumo', i.nombre, 'unidad', i.unidad,
-                                'cantidad', r.cantidad, 'removible', r.removible, 'etiqueta', r.etiqueta) ORDER BY r.orden, r.id)
+                                'cantidad', r.cantidad, 'removible', r.removible, 'etiqueta', r.etiqueta,
+                                'porciones', r.porciones, 'max_porciones', r.max_porciones, 'porcion_nombre', r.porcion_nombre) ORDER BY r.orden, r.id)
                          FROM receta_items r JOIN insumos i ON i.id = r.insumo_id WHERE r.precio_producto_id = v.id), '[]'::json)
                   ) ORDER BY v.orden, v.precio)
              FROM precios_producto v WHERE v.producto_id = p.id AND v.activo), '[]'::json) AS variantes
@@ -104,6 +105,10 @@ const productoSchema = z.object({
               cantidad: z.number().positive(),
               removible: z.boolean().default(false),
               etiqueta: z.string().nullish(),
+              /** Se pide a gusto: cuántas porciones trae normal (2 rodajas), el máximo y cómo se llama la porción */
+              porciones: z.number().int().min(1).max(20).nullish(),
+              max_porciones: z.number().int().min(1).max(30).nullish(),
+              porcion_nombre: z.string().trim().max(30).nullish(),
             }),
           )
           .default([]),
@@ -174,8 +179,10 @@ async function guardarProducto(id: number | null, p: z.infer<typeof productoSche
         if (vistos.has(r.insumo_id)) throw new HttpError(400, `El insumo está repetido en la receta de "${v.presentacion}"`);
         vistos.add(r.insumo_id);
         await query(
-          `INSERT INTO receta_items (precio_producto_id, insumo_id, cantidad, removible, etiqueta, orden) VALUES ($1,$2,$3,$4,$5,$6)`,
-          [varianteId, r.insumo_id, r.cantidad, r.removible, r.etiqueta || null, j + 1], db,
+          `INSERT INTO receta_items (precio_producto_id, insumo_id, cantidad, removible, etiqueta, orden, porciones, max_porciones, porcion_nombre)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+          [varianteId, r.insumo_id, r.cantidad, r.removible, r.etiqueta || null, j + 1, r.porciones ?? null,
+           r.porciones ? Math.max(r.max_porciones ?? r.porciones * 2, r.porciones) : null, r.porciones ? r.porcion_nombre || null : null], db,
         );
       }
     }
