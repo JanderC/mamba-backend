@@ -4,7 +4,7 @@ import { query } from '../../db/pool.js';
 import { R, permitir } from '../../middlewares/auth.js';
 import { asegurarTablasQr, cartaQr, crearPedidoQr, cuentaQr, estadoPedidosQr, pedidoQrSchema, pedirCuentaQr } from '../../services/pedidosQr.js';
 import {
-  agregarVideo, cerrarLlamada, estadoMesa, irALlamada, latidoTablet, listarTablets, listarVideos, llamadasActivas, llamarMesonero, revisarPin,
+  agregarVideo, cerrarLlamada, videoConError, estadoMesa, irALlamada, latidoTablet, listarTablets, listarVideos, llamadasActivas, llamarMesonero, revisarPin,
   tabletPorClave, vincularTablet,
 } from '../../services/tablets.js';
 import { HttpError, notFound } from '../../utils/http.js';
@@ -76,6 +76,15 @@ tabletRouter.post('/:clave/latido', async (req, res) => {
   res.json({ ok: true });
 });
 
+tabletRouter.post('/:clave/videos/:youtubeId/error', async (req, res) => {
+  await tabletPorClave(String(req.params.clave));
+  const { codigo } = z.object({ codigo: z.number().int() }).parse(req.body ?? {});
+  const id = String(req.params.youtubeId);
+  if (!/^[\w-]{11}$/.test(id)) throw new HttpError(400, 'Video inválido');
+  await videoConError(id, codigo);
+  res.json({ ok: true });
+});
+
 tabletRouter.post('/:clave/pin', async (req, res) => {
   const t = await tabletPorClave(String(req.params.clave));
   const { pin } = z.object({ pin: z.string().max(12) }).parse(req.body ?? {});
@@ -121,10 +130,11 @@ tabletsAdminRouter.post('/videos', permitir(...R.gestion), async (req, res) => {
 });
 
 tabletsAdminRouter.patch('/videos/:id', permitir(...R.gestion), async (req, res) => {
-  const d = z.object({ titulo: z.string().trim().min(1).max(150).optional(), activo: z.boolean().optional(), orden: z.number().int().optional() }).parse(req.body);
+  const d = z.object({ titulo: z.string().trim().min(1).max(150).optional(), activo: z.boolean().optional(), orden: z.number().int().optional(), reintentar: z.boolean().optional() }).parse(req.body);
   const [v] = await query(
-    `UPDATE videos_ninos SET titulo = COALESCE($2, titulo), activo = COALESCE($3, activo), orden = COALESCE($4, orden) WHERE id = $1 RETURNING *`,
-    [idNum(req.params.id), d.titulo ?? null, d.activo ?? null, d.orden ?? null]);
+    `UPDATE videos_ninos SET titulo = COALESCE($2, titulo), activo = COALESCE($3, activo), orden = COALESCE($4, orden),
+            error = CASE WHEN $5 THEN NULL ELSE error END, error_en = CASE WHEN $5 THEN NULL ELSE error_en END WHERE id = $1 RETURNING *`,
+    [idNum(req.params.id), d.titulo ?? null, d.activo ?? null, d.orden ?? null, d.reintentar === true]);
   if (!v) throw notFound('Video');
   res.json(v);
 });

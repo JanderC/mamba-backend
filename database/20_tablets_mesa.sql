@@ -64,6 +64,10 @@ CREATE TABLE IF NOT EXISTS videos_ninos (
   creado_en   timestamptz NOT NULL DEFAULT now()
 );
 
+-- Si YouTube no deja reproducir un video dentro de la tablet (su dueño lo bloqueó), la tablet lo reporta y deja de ofrecerlo
+ALTER TABLE videos_ninos ADD COLUMN IF NOT EXISTS error text;
+ALTER TABLE videos_ninos ADD COLUMN IF NOT EXISTS error_en timestamptz;
+
 INSERT INTO ajustes (clave, valor) VALUES ('licor_aprueba_mesonero', 'true'::jsonb) ON CONFLICT (clave) DO NOTHING;
 -- PIN para que el personal salga del modo tablet (cámbialo en Configuración → Tablets)
 INSERT INTO ajustes (clave, valor) VALUES ('tablet_pin', '"2580"'::jsonb) ON CONFLICT (clave) DO NOTHING;

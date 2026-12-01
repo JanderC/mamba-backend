@@ -222,10 +222,19 @@ export async function agregarVideo(url: string) {
   const [{ orden }] = await query<{ orden: number }>(`SELECT COALESCE(max(orden), 0) + 1 AS orden FROM videos_ninos`);
   const [v] = await query(
     `INSERT INTO videos_ninos (youtube_id, titulo, canal, orden) VALUES ($1,$2,$3,$4)
-     ON CONFLICT (youtube_id) DO UPDATE SET activo = true, titulo = EXCLUDED.titulo, canal = EXCLUDED.canal RETURNING *`,
+     ON CONFLICT (youtube_id) DO UPDATE SET activo = true, error = NULL, error_en = NULL, titulo = EXCLUDED.titulo, canal = EXCLUDED.canal RETURNING *`,
     [id, (info.title ?? 'Video').slice(0, 150), info.author_name?.slice(0, 80) ?? null, orden]);
   return v;
 }
 
-export const listarVideos = (soloActivos: boolean) =>
-  query(`SELECT id, youtube_id, titulo, canal, orden, activo FROM videos_ninos ${soloActivos ? 'WHERE activo' : ''} ORDER BY orden, id`, [], pool);
+export const listarVideos = (paraTablet: boolean) =>
+  query(`SELECT id, youtube_id, titulo, canal, orden, activo, error, error_en FROM videos_ninos ${paraTablet ? 'WHERE activo' : ''} ORDER BY orden, id`, [], pool);
+
+/**
+ * Una tablet avisa que no pudo reproducir un video: la gerencia lo ve marcado en el panel para quitarlo si sigue fallando.
+ * No se esconde de las demás tablets: el fallo puede ser del wifi de esa tablet (YouTube a veces pide «confirmar que no eres un bot»).
+ */
+export async function videoConError(youtubeId: string, codigo: number) {
+  const texto = codigo === 100 || codigo === 105 ? 'El video ya no existe en YouTube' : 'YouTube no lo dejó reproducir (su dueño lo bloquea fuera de YouTube o la conexión de la tablet)';
+  await query(`UPDATE videos_ninos SET error = $2, error_en = now() WHERE youtube_id = $1 AND error IS NULL`, [youtubeId, `${texto} (código ${codigo})`]);
+}
