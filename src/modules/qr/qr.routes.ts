@@ -5,6 +5,8 @@ import {
   aceptarPedidoQr, cuentaQr, pedirCuentaQr, asegurarTablasQr, bandejaQr, cartaQr, crearPedidoQr, estadoPedidosQr, pedidoQrSchema, rechazarPedidoQr, regenerarQr,
 } from '../../services/pedidosQr.js';
 import { HttpError } from '../../utils/http.js';
+import { llamarMesonero } from '../../services/tablets.js';
+import { mesaPorToken } from '../../services/pedidosQr.js';
 
 const idNum = (v: string | string[]) => {
   const n = Number(v);
@@ -27,6 +29,13 @@ qrRouter.get('/:token', async (req, res) => {
 qrRouter.post('/:token/pedidos', async (req, res) => {
   const datos = pedidoQrSchema.parse(req.body);
   res.status(201).json(await crearPedidoQr(String(req.params.token), datos, req.ip ?? 'desconocida'));
+});
+
+/** Llamar al mesonero desde el QR del teléfono (igual que desde la tablet) */
+qrRouter.post('/:token/llamar', async (req, res) => {
+  const { motivo } = z.object({ motivo: z.string().trim().min(2).max(80).default('Necesito algo') }).parse(req.body ?? {});
+  const mesa = await mesaPorToken(String(req.params.token));
+  res.json(await llamarMesonero(mesa, motivo, null));
 });
 
 /** El cliente pide la cuenta desde su mesa */

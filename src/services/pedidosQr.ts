@@ -35,7 +35,7 @@ export function asegurarTablasQr() {
 // ---------------------------------------------------------------------- Mesa por su código
 type MesaQr = { id: number; numero: number; nombre: string | null; tipo: string; zona: string | null; activo: boolean };
 
-async function mesaPorToken(token: string, db: Db = pool): Promise<MesaQr> {
+export async function mesaPorToken(token: string, db: Db = pool): Promise<MesaQr> {
   if (!/^[a-z0-9]{6,40}$/i.test(token)) throw notFound('Mesa');
   const [m] = await query<MesaQr>(
     `SELECT m.id, m.numero, m.nombre, m.tipo, m.activo, z.nombre AS zona FROM mesas m LEFT JOIN zonas z ON z.id = m.zona_id WHERE m.qr_token = $1`,
@@ -161,7 +161,39 @@ export async function cuentaDelTelefono(mesaId: number, previos: number[], db: D
 
 const ultimoPorIp = new Map<string, number>();
 
-export async function crearPedidoQr(token: string, datos: z.infer<typeof pedidoQrSchema>, ip: string) {
+/** Variantes cuya categoría lleva alcohol (lo aprueba el mesonero) */
+async function variantesConLicor(ids: number[]) {
+  if (!ids.length) return new Set<number>();
+  const r = await query<{ id: number }>(
+    `SELECT pp.id FROM precios_producto pp JOIN productos p ON p.id = pp.producto_id JOIN categorias_menu c ON c.id = p.categoria_id
+      WHERE pp.id = ANY($1::int[]) AND c.con_alcohol`, [ids]);
+  return new Set(r.map((x) => Number(x.id)));
+}
+
+/**
+ * El mesonero de la mesa (el de su cuenta abierta más reciente), para avisarle a él primero.
+ * Si la cuenta la abrió el sistema (QR automático) o alguien que no es mesonero, no tiene: se avisa a todos.
+ */
+export async function mesoneroDeMesa(mesaId: number, db: Db = pool) {
+  const [c] = await query<{ id: number; mesonero_id: number | null }>(
+    `SELECT c.id, CASE WHEN u.rol = 'mesonero' THEN c.mesonero_id END AS mesonero_id
+       FROM cuentas c LEFT JOIN usuarios u ON u.id = c.mesonero_id
+      WHERE c.mesa_id = $1 AND c.estado = 'abierta' ORDER BY c.abierta_en DESC LIMIT 1`, [mesaId], db);
+  return { cuenta_id: c?.id ?? null, mesonero_id: c?.mesonero_id ?? null };
+}
+
+/** El primer mesonero que atiende una mesa sin mesonero (aprueba su pedido o va a su llamada) se queda con ella */
+export async function tomarMesa(cuentaId: number | null, usuario: UsuarioToken, db: Db = pool) {
+  if (!cuentaId || usuario.rol !== 'mesonero') return;
+  await query(
+    `UPDATE cuentas SET mesonero_id = $2 WHERE id = $1 AND estado = 'abierta'
+        AND (mesonero_id IS NULL OR mesonero_id IN (SELECT id FROM usuarios WHERE rol <> 'mesonero'))`, [cuentaId, usuario.id], db);
+}
+
+type Origen = { ip: string; tablet_id?: number | null };
+
+export async function crearPedidoQr(token: string, datos: z.infer<typeof pedidoQrSchema>, origen: Origen | string) {
+  const { ip, tablet_id = null } = typeof origen === 'string' ? { ip: origen } : origen;
   const mesa = await mesaPorToken(token);
   const ajustes = await leerAjustes();
   if (!ajustes.pedidos_qr_activo) throw new HttpError(403, 'En este momento los pedidos se toman con tu mesero. ¡Llámalo y con gusto te atiende!');
@@ -176,7 +208,7 @@ export async function crearPedidoQr(token: string, datos: z.infer<typeof pedidoQ
   const whatsapp = normalizarWhatsapp(datos.whatsapp);
   if (datos.whatsapp?.trim() && !whatsapp) throw new HttpError(400, 'Revisa tu número de WhatsApp: escríbelo completo, ej. 300 123 4567');
   const moneda = ajustes.moneda_principal;
-  const { lineas, total } = await cotizar(pool, items, moneda, await tasaVigente());
+  const tasa = await tasaVigente();
 
   // ¿A qué cuenta va? La de este teléfono; si no, la que eligió el cliente; o una aparte si son clientes nuevos
   let destino = await cuentaDelTelefono(mesa.id, datos.previos);
@@ -186,31 +218,53 @@ export async function crearPedidoQr(token: string, datos: z.infer<typeof pedidoQ
     destino = c.id;
   }
   const nueva = !destino && datos.cuenta_nueva;
-  const [p] = await query<{ id: number; creado_en: string }>(
-    `INSERT INTO pedidos_qr (mesa_id, nombre_cliente, nota, items, resumen, moneda, total_estimado, ip, cuenta_destino, cuenta_nueva, whatsapp)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id, creado_en`,
-    [mesa.id, datos.nombre_cliente || null, datos.nota || null, JSON.stringify(items), JSON.stringify(lineas), moneda, total, ip, destino, nueva, whatsapp],
-  );
+
+  // Lo que lleva alcohol va aparte: espera a que el mesonero lo apruebe (aunque lo demás salga solo a cocina)
+  const licor = ajustes.licor_aprueba_mesonero ? await variantesConLicor(items.map((i) => i.variante_id)) : new Set<number>();
+  const grupos = [
+    { items: items.filter((i) => !licor.has(i.variante_id)), con_licor: false },
+    { items: items.filter((i) => licor.has(i.variante_id)), con_licor: true },
+  ].filter((g) => g.items.length);
+  const { mesonero_id } = await mesoneroDeMesa(mesa.id);
+
+  const creados: { id: number; creado_en: string; estado: string; resumen: LineaResumen[]; total: number; con_licor: boolean }[] = [];
+  for (const g of grupos) {
+    const { lineas, total } = await cotizar(pool, g.items, moneda, tasa);
+    const [p] = await query<{ id: number; creado_en: string }>(
+      `INSERT INTO pedidos_qr (mesa_id, nombre_cliente, nota, items, resumen, moneda, total_estimado, ip, cuenta_destino, cuenta_nueva, whatsapp, con_licor, tablet_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING id, creado_en`,
+      [mesa.id, datos.nombre_cliente || null, datos.nota || null, JSON.stringify(g.items), JSON.stringify(lineas), moneda, total, ip, destino, nueva, whatsapp, g.con_licor, tablet_id],
+    );
+    creados.push({ id: p.id, creado_en: p.creado_en, estado: 'pendiente', resumen: lineas, total, con_licor: g.con_licor });
+    emitir({ tipo: 'pedido_qr', accion: 'nuevo', id: p.id, mesa_id: mesa.id, lugar: lugarMesa(mesa), cliente: datos.nombre_cliente || null,
+      items: lineas.reduce((s, l) => s + l.cantidad, 0), total, moneda, con_licor: g.con_licor, mesonero_id, tablet: !!tablet_id });
+  }
   ultimoPorIp.set(ip, ahora);
   if (ultimoPorIp.size > 5000) ultimoPorIp.clear();
 
-  emitir({ tipo: 'pedido_qr', accion: 'nuevo', id: p.id, mesa_id: mesa.id, lugar: lugarMesa(mesa), cliente: datos.nombre_cliente || null,
-    items: lineas.reduce((s, l) => s + l.cantidad, 0), total, moneda });
-
-  // Aceptación automática (ajuste): sale directo a cocina/barra. Si no se puede (p. ej. la mesa tiene varias
-  // cuentas abiertas y hay que elegir), queda pendiente para que la barra lo acepte a mano.
+  // Aceptación automática (ajuste): sale directo a cocina/barra, salvo el licor si lo aprueba el mesonero.
+  // Si no se puede (p. ej. la mesa tiene varias cuentas abiertas y hay que elegir), queda pendiente para aceptarlo a mano.
   if (ajustes.qr_auto_aceptar) {
-    try {
-      const [actor] = await query<{ id: number }>(`SELECT id FROM usuarios WHERE activo AND rol IN ('admin','gerente') ORDER BY (rol = 'admin') DESC, id LIMIT 1`);
-      if (actor) {
-        await aceptarPedidoQr(p.id, { id: actor.id, nombre: 'QR automático', rol: 'barra' }, null);
-        return { id: p.id, estado: 'aceptado', creado_en: p.creado_en, resumen: lineas, total, moneda };
+    const [actor] = await query<{ id: number }>(`SELECT id FROM usuarios WHERE activo AND rol IN ('admin','gerente') ORDER BY (rol = 'admin') DESC, id LIMIT 1`);
+    for (const c of creados) {
+      if (!actor || (c.con_licor && ajustes.licor_aprueba_mesonero)) continue;
+      try {
+        await aceptarPedidoQr(c.id, { id: actor.id, nombre: 'QR automático', rol: 'barra' }, null);
+        c.estado = 'aceptado';
+      } catch (e) {
+        console.warn('[qr] no se pudo aceptar solo, queda pendiente:', (e as Error).message);
       }
-    } catch (e) {
-      console.warn('[qr] no se pudo aceptar solo, queda pendiente:', (e as Error).message);
     }
   }
-  return { id: p.id, estado: 'pendiente', creado_en: p.creado_en, resumen: lineas, total, moneda };
+  // El primero es «el pedido» (compatibilidad); `pedidos` trae todos (comida y licor por separado)
+  const [primero] = creados;
+  const total = redondearMoneda(creados.reduce((s, c) => s + c.total, 0), moneda);
+  return {
+    id: primero.id, estado: primero.estado, creado_en: primero.creado_en, resumen: creados.flatMap((c) => c.resumen), total, moneda,
+    ids: creados.map((c) => c.id),
+    pedidos: creados.map((c) => ({ id: c.id, estado: c.estado, creado_en: c.creado_en, resumen: c.resumen, total: c.total, moneda, con_licor: c.con_licor, motivo: null, items: [] })),
+    licor_por_aprobar: creados.some((c) => c.con_licor && c.estado === 'pendiente'),
+  };
 }
 
 /** Lo que el cliente ve de sus pedidos (solo los de su mesa) */
@@ -219,7 +273,7 @@ export async function estadoPedidosQr(token: string, ids: number[]) {
   if (!ids.length) return [];
   // Cada producto con su estado en cocina/barra (si ya fue aceptado): confirmado → preparando → listo → entregado
   return query(
-    `SELECT p.id, p.estado, p.motivo, p.resumen, p.total_estimado AS total, p.moneda, p.creado_en, p.atendido_en,
+    `SELECT p.id, p.estado, p.motivo, p.resumen, p.total_estimado AS total, p.moneda, p.creado_en, p.atendido_en, p.con_licor,
             COALESCE((SELECT json_agg(json_build_object('nombre', i.nombre, 'presentacion', i.presentacion, 'cantidad', i.cantidad,
                                                         'estado', CASE WHEN i.en_barra_desde IS NOT NULL THEN 'pendiente' ELSE i.estado END,
                                                         'estacion', i.estacion) ORDER BY i.id)
@@ -234,7 +288,9 @@ export async function estadoPedidosQr(token: string, ids: number[]) {
 export async function bandejaQr() {
   return query(
     `SELECT p.id, p.mesa_id, p.cuenta_id, p.nombre_cliente, p.nota, p.resumen, p.moneda, p.total_estimado AS total, p.estado, p.motivo,
-            p.cuenta_nueva, p.cuenta_destino, (SELECT numero FROM cuentas WHERE id = p.cuenta_destino) AS destino_numero,
+            p.cuenta_nueva, p.cuenta_destino, p.con_licor, (p.tablet_id IS NOT NULL) AS desde_tablet,
+            (SELECT CASE WHEN mu.rol = 'mesonero' THEN c.mesonero_id END FROM cuentas c LEFT JOIN usuarios mu ON mu.id = c.mesonero_id
+              WHERE c.mesa_id = p.mesa_id AND c.estado = 'abierta' ORDER BY c.abierta_en DESC LIMIT 1) AS mesonero_id, (SELECT numero FROM cuentas WHERE id = p.cuenta_destino) AS destino_numero,
             p.creado_en, p.atendido_en, u.nombre AS atendido_por, m.numero AS mesa_numero, m.nombre AS mesa_nombre, m.tipo AS mesa_tipo, z.nombre AS zona,
             COALESCE((SELECT json_agg(json_build_object('id', c.id, 'numero', c.numero, 'nombre_cliente', c.nombre_cliente, 'mesonero', mu.nombre) ORDER BY c.abierta_en)
                         FROM cuentas c LEFT JOIN usuarios mu ON mu.id = c.mesonero_id
@@ -286,6 +342,7 @@ export async function aceptarPedidoQr(id: number, usuario: UsuarioToken, cuentaE
     }
     const items = (pedido.items as z.infer<typeof itemSchema>[]).map((i) => ({ ...i, notas: [i.notas, pedido.nota].filter(Boolean).join(' · ') || null }));
     await agregarItems(db, cuentaId!, items, usuario, false);
+    await tomarMesa(cuentaId, usuario, db);
     // La ronda con la que entró a la cuenta: el cliente sigue esos productos desde su teléfono
     const [{ ronda }] = await query<{ ronda: number }>(`SELECT MAX(ronda) AS ronda FROM cuenta_items WHERE cuenta_id = $1`, [cuentaId], db);
     await query(`UPDATE pedidos_qr SET estado = 'aceptado', cuenta_id = $2, atendido_en = now(), atendido_por = $3, ronda = $4 WHERE id = $1`, [id, cuentaId, usuario.id, ronda], db);

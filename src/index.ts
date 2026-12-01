@@ -5,11 +5,14 @@ import { aplicarMigraciones } from './services/migraciones.js';
 import { asegurarImpresion } from './services/impresion.js';
 import { asegurarTablasQr } from './services/pedidosQr.js';
 import { iniciarTareasProgramadas } from './services/recordatorios.js';
+import { iniciarRevisorLlamadas } from './services/tablets.js';
 import { autoIniciarWhatsapp } from './services/whatsapp/conexion.js';
 
 const server = app.listen(env.PORT, () => {
   console.log(`🐍 Mamba API escuchando en http://localhost:${env.PORT}/api`);
   iniciarTareasProgramadas();
+  // Llamadas al mesonero: si nadie responde en 2 min le suena a todos
+  iniciarRevisorLlamadas();
   void autoIniciarWhatsapp();
   // Cambios de esquema aditivos (inventario por áreas…)
   void aplicarMigraciones();

@@ -30,14 +30,16 @@ const categoriaSchema = z.object({
   icono: z.string().nullish(),
   orden: z.number().int().default(0),
   activo: z.boolean().default(true),
+  /** Lo que el cliente pide de esta categoría desde el QR o la tablet lo aprueba el mesonero */
+  con_alcohol: z.boolean().default(false),
 });
 
 catalogoRouter.post('/categorias', permitir(...R.gestion), async (req, res) => {
   const c = categoriaSchema.parse(req.body);
   const [n] = await query(
-    `INSERT INTO categorias_menu (slug, nombre, descripcion, tipo, estacion, icono, orden, activo)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
-    [`${slugify(c.nombre)}-${Date.now().toString(36).slice(-4)}`, c.nombre, c.descripcion ?? null, c.tipo, c.estacion, c.icono ?? null, c.orden, c.activo],
+    `INSERT INTO categorias_menu (slug, nombre, descripcion, tipo, estacion, icono, orden, activo, con_alcohol)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
+    [`${slugify(c.nombre)}-${Date.now().toString(36).slice(-4)}`, c.nombre, c.descripcion ?? null, c.tipo, c.estacion, c.icono ?? null, c.orden, c.activo, c.con_alcohol],
   );
   res.status(201).json(n);
 });
@@ -45,8 +47,8 @@ catalogoRouter.post('/categorias', permitir(...R.gestion), async (req, res) => {
 catalogoRouter.put('/categorias/:id', permitir(...R.gestion), async (req, res) => {
   const c = categoriaSchema.parse(req.body);
   const [n] = await query(
-    `UPDATE categorias_menu SET nombre=$2, descripcion=$3, tipo=$4, estacion=$5, icono=$6, orden=$7, activo=$8 WHERE id=$1 RETURNING *`,
-    [req.params.id, c.nombre, c.descripcion ?? null, c.tipo, c.estacion, c.icono ?? null, c.orden, c.activo],
+    `UPDATE categorias_menu SET nombre=$2, descripcion=$3, tipo=$4, estacion=$5, icono=$6, orden=$7, activo=$8, con_alcohol=$9 WHERE id=$1 RETURNING *`,
+    [req.params.id, c.nombre, c.descripcion ?? null, c.tipo, c.estacion, c.icono ?? null, c.orden, c.activo, c.con_alcohol],
   );
   if (!n) throw notFound('Categoría');
   res.json(n);

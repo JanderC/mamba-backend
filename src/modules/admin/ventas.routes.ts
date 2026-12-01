@@ -26,7 +26,7 @@ posRouter.get('/catalogo', async (_req, res) => {
 export async function armarCatalogo() {
   const tasa = await tasaVigente();
   const [categorias, productos, variantes, receta, adicionales, seleccionables] = await Promise.all([
-    query(`SELECT id, nombre, icono, tipo, estacion FROM categorias_menu WHERE activo ORDER BY orden`),
+    query(`SELECT id, nombre, icono, tipo, estacion, con_alcohol FROM categorias_menu WHERE activo ORDER BY orden`),
     // vendidos: unidades de los últimos 30 días, para la pestaña «Más pedidos» del POS
     query(`SELECT p.id, p.categoria_id, p.nombre, p.descripcion, p.moneda_base, p.disponible, p.destacado, p.imagen_url,
                   COALESCE((SELECT SUM(i.cantidad) FROM cuenta_items i

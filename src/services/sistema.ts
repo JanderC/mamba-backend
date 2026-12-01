@@ -63,6 +63,10 @@ export type Ajustes = {
   cierre_hora: number;
   /** Avisar por WhatsApp al cliente del QR cómo va su pedido (si dejó su número) */
   qr_avisos_whatsapp: boolean;
+  /** Lo que el cliente pide con alcohol (QR o tablet) espera a que el mesonero lo apruebe, aunque lo demás se acepte solo */
+  licor_aprueba_mesonero: boolean;
+  /** PIN con el que el personal sale del modo tablet de mesa */
+  tablet_pin: string;
 };
 
 const DEFECTO: Ajustes = {
@@ -80,6 +84,8 @@ const DEFECTO: Ajustes = {
   cierre_email: '',
   cierre_hora: 6,
   qr_avisos_whatsapp: true,
+  licor_aprueba_mesonero: true,
+  tablet_pin: '2580',
 };
 
 export async function leerAjustes(db: Db = pool): Promise<Ajustes> {

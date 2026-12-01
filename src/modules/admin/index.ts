@@ -11,6 +11,7 @@ import { reportesRouter } from './reportes.routes.js';
 import { salonRouter } from './salon.routes.js';
 import { conectarVivo } from '../../services/vivo.js';
 import { pedidosQrRouter } from '../qr/qr.routes.js';
+import { llamadasRouter, tabletsAdminRouter } from '../tablet/tablet.routes.js';
 import { comandasRouter, cuentasRouter, posRouter } from './ventas.routes.js';
 import { whatsappRouter } from './whatsapp.routes.js';
 import { asistenciaRouter } from './asistencia.routes.js';
@@ -36,6 +37,8 @@ adminRouter.use('/cuentas', cuentasRouter);
 adminRouter.use('/creditos', creditosRouter);
 adminRouter.use('/comandas', comandasRouter);
 adminRouter.use('/pedidos-qr', pedidosQrRouter);
+adminRouter.use('/llamadas', llamadasRouter);
+adminRouter.use('/tablets', tabletsAdminRouter);
 adminRouter.use('/caja', cajaRouter);
 adminRouter.use('/cajas', cajasCrud);
 
